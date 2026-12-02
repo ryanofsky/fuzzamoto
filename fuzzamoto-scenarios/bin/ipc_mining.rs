@@ -6,6 +6,14 @@
 //! calls from the other thread. Up to `MAX_TEMPLATES` templates are kept; destroyed
 //! templates stay in the list, so later calls reach a destroyed template.
 //!
+//! This variant follows bitcoin#36525 (Sjors: "mining: add Block interface, fix
+//! template data race") at its head 283d5ae4: BlockTemplate.block() returns a Block
+//! (header, data, coinbaseMerklePath, destroy), submitSolution (@12) and
+//! Mining.submitBlock (@10) return `accepted` plus a Block, and the old
+//! getBlockHeader/getBlock/getCoinbaseMerklePath are deprecated stubs. The GetBlock*,
+//! GetBlockHeader and GetCoinbaseMerklePath ops go through block(); Block ops act on
+//! up to `MAX_BLOCKS` Blocks the same way template ops act on templates.
+//!
 //! Besides the node crashing, the scenario fails when:
 //! - a waitNext or waitTipChanged call takes longer than its timeout plus `WAIT_SLACK`
 //!   (all timeouts are bounded: 0-50 ms, or 0, negative, -inf or NaN), or
@@ -51,6 +59,8 @@ pub mod rpc_capnp {
 const MAX_STEPS: usize = 32;
 /// Templates kept at once (created by createNewBlock or waitNext).
 const MAX_TEMPLATES: usize = 8;
+/// Blocks kept at once (from BlockTemplate.block, submitSolution and submitBlock).
+const MAX_BLOCKS: usize = 8;
 /// How much longer than its timeout a wait may take. Calls on the same client thread
 /// run one after another, so a wait can queue behind up to MAX_STEPS 50 ms waits.
 const WAIT_SLACK: Duration = Duration::from_millis(2500);
@@ -60,6 +70,7 @@ const CALL_LIMIT: Duration = Duration::from_secs(5);
 
 type Mining = mining_capnp::mining::Client;
 type Template = mining_capnp::block_template::Client;
+type Block = mining_capnp::block::Client;
 type Thread = proxy_capnp::thread::Client;
 type Call = Pin<Box<dyn Future<Output = Outcome>>>;
 
@@ -75,6 +86,9 @@ enum Outcome {
     /// getCoinbaseTx result: its byte fields, and a serialized coinbase built from it.
     Coinbase(Vec<Vec<u8>>, Vec<u8>),
     Template(Template),
+    Block(Block),
+    /// submitSolution/submitBlock result: whether the node accepted it, and the Block.
+    Submitted(bool, Block),
     /// A wait took longer than its timeout allows.
     Late(String),
 }
@@ -222,7 +236,12 @@ async fn submit_block(m: Mining, t: Thread, block: Vec<u8>) -> Result<Outcome, c
     let mut req = m.submit_block_request();
     context!(req, t);
     req.get().set_block(&block);
-    Ok(Outcome::Bool(req.send().promise.await?.get()?.get_result()))
+    let resp = req.send().promise.await?;
+    let r = resp.get()?;
+    if r.get_accepted() {
+        log::info!("submitBlock: block accepted");
+    }
+    Ok(Outcome::Submitted(r.get_accepted(), r.get_result()?))
 }
 
 async fn interrupt(m: Mining) -> Result<Outcome, capnp::Error> {
@@ -239,18 +258,60 @@ async fn destroy(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
     Ok(Outcome::Nothing)
 }
 
+async fn template_block(b: Template, t: Thread) -> Result<Block, capnp::Error> {
+    let mut req = b.block_request();
+    context!(req, t);
+    req.send().promise.await?.get()?.get_result()
+}
+
+async fn get_template_block(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
+    Ok(Outcome::Block(template_block(b, t).await?))
+}
+
+/// getBlockHeader is BlockTemplate.block() then Block.header() since bitcoin#36525.
 async fn get_block_header(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
-    let mut req = b.get_block_header_request();
+    let blk = template_block(b, t.clone()).await?;
+    block_header(blk, t).await
+}
+
+/// getBlock is BlockTemplate.block() then Block.data() since bitcoin#36525.
+async fn get_block(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
+    let blk = template_block(b, t.clone()).await?;
+    block_data(blk, t).await
+}
+
+// --- Block calls (bitcoin#36525) ---
+
+async fn block_header(blk: Block, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = blk.header_request();
     context!(req, t);
     let resp = req.send().promise.await?;
     Ok(Outcome::Header(resp.get()?.get_result()?.to_vec()))
 }
 
-async fn get_block(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
-    let mut req = b.get_block_request();
+async fn block_data(blk: Block, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = blk.data_request();
     context!(req, t);
     let resp = req.send().promise.await?;
     Ok(Outcome::Bytes(vec![resp.get()?.get_result()?.to_vec()]))
+}
+
+async fn block_coinbase_merkle_path(blk: Block, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = blk.coinbase_merkle_path_request();
+    context!(req, t);
+    let resp = req.send().promise.await?;
+    let mut path = Vec::new();
+    for h in resp.get()?.get_result()?.iter() {
+        path.push(h?.to_vec());
+    }
+    Ok(Outcome::Bytes(path))
+}
+
+async fn block_destroy(blk: Block, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = blk.destroy_request();
+    context!(req, t);
+    req.send().promise.await?;
+    Ok(Outcome::Nothing)
 }
 
 async fn get_tx_fees(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
@@ -355,15 +416,10 @@ async fn get_coinbase_tx(b: Template, t: Thread) -> Result<Outcome, capnp::Error
     Ok(Outcome::Coinbase(parts, coinbase))
 }
 
+/// getCoinbaseMerklePath is BlockTemplate.block() then Block.coinbaseMerklePath().
 async fn get_coinbase_merkle_path(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
-    let mut req = b.get_coinbase_merkle_path_request();
-    context!(req, t);
-    let resp = req.send().promise.await?;
-    let mut path = Vec::new();
-    for h in resp.get()?.get_result()?.iter() {
-        path.push(h?.to_vec());
-    }
-    Ok(Outcome::Bytes(path))
+    let blk = template_block(b, t.clone()).await?;
+    block_coinbase_merkle_path(blk, t).await
 }
 
 async fn submit_solution(
@@ -380,12 +436,13 @@ async fn submit_solution(
     req.get().set_timestamp(timestamp);
     req.get().set_nonce(nonce);
     req.get().set_coinbase(&coinbase);
-    let accepted = req.send().promise.await?.get()?.get_result();
-    if accepted {
+    let resp = req.send().promise.await?;
+    let r = resp.get()?;
+    if r.get_accepted() {
         // Counted by native replays to see how many inputs mine a block.
         log::info!("submitSolution: block accepted");
     }
-    Ok(Outcome::Bool(accepted))
+    Ok(Outcome::Submitted(r.get_accepted(), r.get_result()?))
 }
 
 /// submitSolution with any parameter the pool couldn't supply (None) fetched from the
@@ -529,9 +586,19 @@ enum Op {
         fee_threshold: ParamSource<i64>,
     },
     InterruptWait,
+    /// BlockTemplate.block(): keep the returned Block.
+    GetTemplateBlock,
     /// Drop the client's reference to the template (releases the capability, unlike
     /// destroy()).
     DropTemplate,
+    // The ops below act on Block `slot % blocks.len()` and are skipped when there are
+    // no Blocks.
+    BlockHeader,
+    BlockData,
+    BlockCoinbaseMerklePath,
+    BlockDestroy,
+    /// Drop the client's reference to the Block.
+    DropBlock,
     /// Wait for all background calls.
     Join,
 }
@@ -552,7 +619,16 @@ impl Op {
                 | Op::SubmitSolutionRaw { .. }
                 | Op::WaitNext { .. }
                 | Op::InterruptWait
+                | Op::GetTemplateBlock
                 | Op::DropTemplate
+        )
+    }
+
+    /// Block ops are skipped when there is no Block.
+    fn needs_block(&self) -> bool {
+        matches!(
+            self,
+            Op::BlockHeader | Op::BlockData | Op::BlockCoinbaseMerklePath | Op::BlockDestroy | Op::DropBlock
         )
     }
 }
@@ -624,6 +700,12 @@ fn steps_from_env() -> Option<Result<Vec<Step>, String>> {
             "WaitNext" => Op::WaitNext { timeout: t10, fee_threshold: ParamSource::Fuzzer(i64::MAX) },
             "InterruptWait" => Op::InterruptWait,
             "DropTemplate" => Op::DropTemplate,
+            "GetTemplateBlock" => Op::GetTemplateBlock,
+            "BlockHeader" => Op::BlockHeader,
+            "BlockData" => Op::BlockData,
+            "BlockCoinbaseMerklePath" => Op::BlockCoinbaseMerklePath,
+            "BlockDestroy" => Op::BlockDestroy,
+            "DropBlock" => Op::DropBlock,
             "Join" => Op::Join,
             _ => return Err(format!("unknown step {name}")),
         };
@@ -729,6 +811,21 @@ async fn connect(socket_path: &str) -> Result<Connection, Box<dyn std::error::Er
     Ok(Connection { mining, threads })
 }
 
+/// Capabilities the client holds during one input.
+#[derive(Default)]
+struct Objects {
+    templates: Vec<Template>,
+    blocks: Vec<Block>,
+}
+
+fn keep<T>(v: &mut Vec<T>, max: usize, slot: u8, x: T) {
+    if v.len() < max {
+        v.push(x);
+    } else {
+        v[slot as usize % max] = x;
+    }
+}
+
 struct IpcMiningScenario {
     target: BitcoinCoreTarget,
     rt: tokio::runtime::Runtime,
@@ -738,10 +835,12 @@ struct IpcMiningScenario {
 
 impl IpcMiningScenario {
     /// Builds the call for one step, or None if it needs a template and there is none.
-    fn call(&self, step: &Step, pool: &Pool, templates: &[Template]) -> Option<Call> {
+    fn call(&self, step: &Step, pool: &Pool, objs: &Objects) -> Option<Call> {
         let m = self.conn.mining.clone();
         let t = self.conn.threads[step.thread as usize].clone();
+        let templates = &objs.templates;
         let tpl = || templates.get(step.slot as usize % templates.len().max(1)).cloned();
+        let blk = || objs.blocks.get(step.slot as usize % objs.blocks.len().max(1)).cloned();
         let call: Call = match &step.op {
             Op::IsTestChain => Box::pin(async move { outcome(is_test_chain(m, t).await, "isTestChain") }),
             Op::IsInitialBlockDownload => Box::pin(async move {
@@ -821,14 +920,34 @@ impl IpcMiningScenario {
                 let b = tpl()?;
                 Box::pin(async move { outcome(interrupt_wait(b).await, "interruptWait") })
             }
-            Op::DropTemplate | Op::Join => return None,
+            Op::GetTemplateBlock => {
+                let b = tpl()?;
+                Box::pin(async move { outcome(get_template_block(b, t).await, "block") })
+            }
+            Op::BlockHeader => {
+                let b = blk()?;
+                Box::pin(async move { outcome(block_header(b, t).await, "Block.header") })
+            }
+            Op::BlockData => {
+                let b = blk()?;
+                Box::pin(async move { outcome(block_data(b, t).await, "Block.data") })
+            }
+            Op::BlockCoinbaseMerklePath => {
+                let b = blk()?;
+                Box::pin(async move { outcome(block_coinbase_merkle_path(b, t).await, "Block.coinbaseMerklePath") })
+            }
+            Op::BlockDestroy => {
+                let b = blk()?;
+                Box::pin(async move { outcome(block_destroy(b, t).await, "Block.destroy") })
+            }
+            Op::DropTemplate | Op::DropBlock | Op::Join => return None,
         };
         Some(call)
     }
 }
 
 /// Records a call's outcome. Returns an error message if the scenario should fail.
-fn record(out: Outcome, pool: &mut Pool, templates: &mut Vec<Template>, slot: u8) -> Result<(), String> {
+fn record(out: Outcome, pool: &mut Pool, objs: &mut Objects, slot: u8) -> Result<(), String> {
     match out {
         Outcome::Nothing => {}
         Outcome::Bool(b) => pool.bools.push(b),
@@ -848,12 +967,11 @@ fn record(out: Outcome, pool: &mut Pool, templates: &mut Vec<Template>, slot: u8
             pool.bytes.extend(parts);
             pool.coinbases.push(tx);
         }
-        Outcome::Template(t) => {
-            if templates.len() < MAX_TEMPLATES {
-                templates.push(t);
-            } else {
-                templates[slot as usize % MAX_TEMPLATES] = t;
-            }
+        Outcome::Template(t) => keep(&mut objs.templates, MAX_TEMPLATES, slot, t),
+        Outcome::Block(b) => keep(&mut objs.blocks, MAX_BLOCKS, slot, b),
+        Outcome::Submitted(accepted, b) => {
+            pool.bools.push(accepted);
+            keep(&mut objs.blocks, MAX_BLOCKS, slot, b);
         }
         Outcome::Late(msg) => return Err(msg),
     }
@@ -891,19 +1009,19 @@ impl<'a> Scenario<'a, TestCase> for IpcMiningScenario {
         let this = &*self;
         let result: Result<(), String> = this.local.block_on(&this.rt, async {
             let mut pool = Pool::default();
-            let mut templates: Vec<Template> = Vec::new();
+            let mut objs = Objects::default();
             let mut pending: Vec<(u8, tokio::task::JoinHandle<Outcome>)> = Vec::new();
 
             async fn join(
                 pending: &mut Vec<(u8, tokio::task::JoinHandle<Outcome>)>,
                 pool: &mut Pool,
-                templates: &mut Vec<Template>,
+                objs: &mut Objects,
             ) -> Result<(), String> {
                 for (slot, handle) in pending.drain(..) {
                     match tokio::time::timeout(CALL_LIMIT, handle).await {
                         Err(_) => return Err(format!("background call still running {CALL_LIMIT:?} after join")),
                         Ok(Err(e)) => return Err(format!("background call panicked: {e}")),
-                        Ok(Ok(out)) => record(out, pool, templates, slot)?,
+                        Ok(Ok(out)) => record(out, pool, objs, slot)?,
                     }
                 }
                 Ok(())
@@ -916,34 +1034,44 @@ impl<'a> Scenario<'a, TestCase> for IpcMiningScenario {
                 // recorded yet, join the pending calls first, so the step isn't skipped
                 // (in asan2, 255 of 267 sampled createNewBlock calls were background ones
                 // whose templates no later step could use).
-                if step.op.needs_template() && templates.is_empty() && !pending.is_empty() {
-                    join(&mut pending, &mut pool, &mut templates).await?;
+                // Same for Blocks (from block(), submitSolution and submitBlock).
+                let missing = (step.op.needs_template() && objs.templates.is_empty())
+                    || (step.op.needs_block() && objs.blocks.is_empty());
+                if missing && !pending.is_empty() {
+                    join(&mut pending, &mut pool, &mut objs).await?;
                 }
                 match step.op {
                     Op::Join => {
-                        join(&mut pending, &mut pool, &mut templates).await?;
+                        join(&mut pending, &mut pool, &mut objs).await?;
                         continue;
                     }
                     Op::DropTemplate => {
-                        if !templates.is_empty() {
-                            let i = step.slot as usize % templates.len();
-                            templates.remove(i);
+                        if !objs.templates.is_empty() {
+                            let i = step.slot as usize % objs.templates.len();
+                            objs.templates.remove(i);
+                        }
+                        continue;
+                    }
+                    Op::DropBlock => {
+                        if !objs.blocks.is_empty() {
+                            let i = step.slot as usize % objs.blocks.len();
+                            objs.blocks.remove(i);
                         }
                         continue;
                     }
                     _ => {}
                 }
-                let Some(call) = this.call(step, &pool, &templates) else { continue };
+                let Some(call) = this.call(step, &pool, &objs) else { continue };
                 if step.background {
                     pending.push((step.slot, tokio::task::spawn_local(call)));
                 } else {
                     match tokio::time::timeout(CALL_LIMIT, call).await {
                         Err(_) => return Err(format!("{:?} still running after {CALL_LIMIT:?}", step.op)),
-                        Ok(out) => record(out, &mut pool, &mut templates, step.slot)?,
+                        Ok(out) => record(out, &mut pool, &mut objs, step.slot)?,
                     }
                 }
             }
-            join(&mut pending, &mut pool, &mut templates).await
+            join(&mut pending, &mut pool, &mut objs).await
         });
 
         if let Err(e) = result {
